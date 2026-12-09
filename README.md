@@ -1,5 +1,7 @@
- * MICROMOUSE - FLOOD FILL (SEM ENCODERS)
-
+*
+ * ============================================================================
+ *  MICROMOUSE - FLOOD FILL (SEM ENCODERS)
+ * ============================================================================
  *  Hardware:
  *    - ESP32 (Arduino core 2.x ou 3.x)
  *    - 3x VL53L0X  (esquerda, frente, direita)  -> I2C0 (Wire)
@@ -10,20 +12,21 @@
  *  Bibliotecas (Library Manager):
  *    - "VL53L0X" by Pololu (versao >= 1.3.0, tem setBus())
  *
- *  Estratégia sem encoders:
+ *  Estrategia sem encoders:
  *    - GIRO: integra a velocidade angular do MPU6050 (controle PD no angulo).
- *    - RETA: mantém o angulo com o giroscopio (PD) e usa os sensores laterais
- *            para centralizar. A distancia de 1 celula é obtida por:
+ *    - RETA: mantem o angulo com o giroscopio (PD) e usa os sensores laterais
+ *            para centralizar. A distancia de 1 celula e obtida por:
  *               a) sensor frontal, se ha parede no fim da celula; ou
  *               b) tempo calibrado (CELL_TIME_MS), caso contrario.
- *    - O giro roda em uma task propria e fica em um barramento I2C separado dos VL53L0X.
+ *    - O gyro roda em uma task propria (core 0) a ~1 kHz, por isso fica em
+ *      um barramento I2C separado dos VL53L0X (que ficam em Wire).
  *
- *  Convenções:
- *    - Direções: 0=Norte(+y) 1=Leste(+x) 2=Sul(-y) 3=Oeste(-x)
+ *  Convencoes:
+ *    - Direcoes: 0=Norte(+y) 1=Leste(+x) 2=Sul(-y) 3=Oeste(-x)
  *    - Mouse inicia na celula (0,0), no centro, olhando para o Norte.
- *    - Ângulo positivo = anti-horário (esquerda).
+ *    - Angulo positivo = anti-horario (esquerda).
  *
- *  Ligações:
+ *  Ligacoes:
  *    VL53L0X : SDA=21  SCL=22  XSHUT_E=16  XSHUT_F=17  XSHUT_D=23
  *    MPU6050 : SDA=18  SCL=19
  *    TB6612  : AIN1=26 AIN2=27 PWMA=25 | BIN1=32 BIN2=33 PWMB=14 | STBY=13
@@ -32,6 +35,7 @@
  *
  *  Modos de teste (MODO): 0 = labirinto, 1 = ler sensores,
  *                         2 = testar giros, 3 = testar reta (5 celulas)
+ * ============================================================================
  */
 
 #include <Arduino.h>
@@ -41,7 +45,7 @@
 #define MODO          0
 #define DEBUG_SERIAL  1
 
-// === PINAGEM ===
+// ============================== PINAGEM ====================================
 #define I2C0_SDA 21
 #define I2C0_SCL 22
 #define I2C1_SDA 18
@@ -62,7 +66,7 @@
 #define PIN_BTN  4
 #define PIN_LED  2
 
-// ==== MOTORES ====
+// ============================== MOTORES ====================================
 #define PWM_FREQ   20000
 #define PWM_RES    8
 #define CH_A       0       // usado apenas no core 2.x
@@ -79,12 +83,12 @@ const bool MOTOR_DIR_INVERTIDO = false;
 #define GYRO_LSB   65.5f   // +-500 dps
 const float GYRO_SINAL = 1.0f;   // use -1.0f se o chip estiver montado de cabeca p/ baixo
 
-// === SENSORES ===
+// ============================== SENSORES ===================================
 #define SENS_ESQ 0
 #define SENS_FRE 1
 #define SENS_DIR 2
 
-// === GEOMETRIA ===
+// ===================== GEOMETRIA (AJUSTE AO SEU ROBO) ======================
 const int CELL_MM            = 180;  // tamanho da celula
 const int FRONT_CENTER_MM    = 50;   // leitura frontal com o mouse centrado e parede a frente
 const int SIDE_CENTER_MM     = 50;   // leitura lateral com o mouse centrado entre paredes
@@ -93,7 +97,7 @@ const int FRONT_WALL_MM      = 120;  // < isto  => ha parede frontal
 const int FRONT_EMERGENCY_MM = 22;   // parada de emergencia
 const int BRAKE_ADVANCE_MM   = 5;    // antecipa a frenagem (compensa latencia)
 
-// === PERFIS DE VELOCIDADE (CALIBRAR) ===
+// ===================== PERFIS DE VELOCIDADE (CALIBRAR) =====================
 // tempoCelulaMs = tempo para percorrer 180mm com esse PWM (incluindo rampa)
 struct Perfil { int pwm; uint16_t tempoCelulaMs; };
 Perfil PERFIL_BUSCA  = {150, 1300};
@@ -102,7 +106,7 @@ Perfil PERFIL_RAPIDO = {200,  950};
 const int   PWM_MIN_RETA = 70;
 const int   RAMPA_MS     = 150;
 
-// === GANHOS DE CONTROLE (SINTONIZAR) ===
+// ===================== GANHOS DE CONTROLE (SINTONIZAR) =====================
 // Reta: steer = KP*(angAlvo-ang) - KD*taxa
 const float KP_HEAD   = 4.0f;
 const float KD_HEAD   = 0.12f;
@@ -120,7 +124,7 @@ const uint16_t TURN_TIMEOUT_MS = 1800;
 
 const int BRAKE_MS = 60;
 
-// === LABIRINTO ===
+// ============================== LABIRINTO ==================================
 #define MAZE 16
 enum { N = 0, E = 1, S = 2, W = 3 };
 const int8_t DX[4] = { 0, 1, 0, -1 };
@@ -129,10 +133,10 @@ const int8_t DY[4] = { 1, 0, -1, 0 };
 uint8_t wallMap[MAZE][MAZE];   // bitmask: bit d = parede na direcao d
 uint8_t distMap[MAZE][MAZE];
 
-int px = 0, py = 0;            // posicao 
-int heading = N;               // direcao
+int px = 0, py = 0;            // posicao do rato
+int heading = N;               // direcao do rato
 
-// === GLOBAIS ===
+// ============================== GLOBAIS ====================================
 VL53L0X tof[3];
 const uint8_t XSHUT_PINS[3] = { XSHUT_ESQ, XSHUT_FRE, XSHUT_DIR };
 
@@ -142,9 +146,9 @@ float gBias = 0.0f;
 
 struct Dist3 { uint16_t e, f, d; };
 
-
+// ===========================================================================
 //  UTILIDADES
-// ===========
+// ===========================================================================
 void ledBlink(int n, int ms) {
   for (int i = 0; i < n; i++) {
     digitalWrite(PIN_LED, HIGH); delay(ms);
@@ -157,9 +161,9 @@ void erroFatal(const char* msg) {
   while (true) ledBlink(1, 80);
 }
 
-// 
+// ===========================================================================
 //  MOTORES (TB6612FNG)
-// ===================
+// ===========================================================================
 void pwmInit(uint8_t pin, uint8_t ch) {
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcAttach(pin, PWM_FREQ, PWM_RES);
@@ -209,9 +213,9 @@ void motorInit() {
   digitalWrite(PIN_STBY, HIGH);
 }
 
-//
+// ===========================================================================
 //  MPU6050 (Wire1) + TASK DE INTEGRACAO
-// =====================================
+// ===========================================================================
 bool mpuWrite(uint8_t reg, uint8_t val) {
   Wire1.beginTransmission(MPU_ADDR);
   Wire1.write(reg);
@@ -270,9 +274,9 @@ void gyroTask(void*) {
 inline float getAngle() { return gAngle; }
 inline float getRate()  { return gRate;  }
 
-//
+// ===========================================================================
 //  VL53L0X (Wire)
-// ===============
+// ===========================================================================
 bool sensoresInit() {
   Wire.begin(I2C0_SDA, I2C0_SCL, 400000);
 
@@ -351,7 +355,7 @@ void andarUmaCelula(const Perfil &pf) {
   Dist3 d0 = lerDistancias();
   d0 = lerDistancias();                                  // leitura fresca
 
-  // Se houver parede no fim da próxima celula, usa o frontal como "fim de curso"
+  // Se ha parede no fim da proxima celula, usa o frontal como "fim de curso"
   bool usaFrontal = d0.f < (CELL_MM + FRONT_CENTER_MM + 40);
 
   float headRef = getAngle();
@@ -397,9 +401,9 @@ void andarUmaCelula(const Perfil &pf) {
   motorBrake();
 }
 
-//
+// ===========================================================================
 //  LABIRINTO / FLOOD FILL
-// ========================
+// ===========================================================================
 inline bool dentro(int x, int y) { return x >= 0 && x < MAZE && y >= 0 && y < MAZE; }
 inline bool temParede(int x, int y, int d) { return wallMap[x][y] & (1 << d); }
 
@@ -548,9 +552,9 @@ void mazeStep() {
   py += DY[heading];
 }
 
-// 
+// ===========================================================================
 //  SETUP / LOOP
-// ==============
+// ===========================================================================
 void esperaBotao() {
   while (digitalRead(PIN_BTN) == HIGH) {
     digitalWrite(PIN_LED, (millis() / 300) & 1);
